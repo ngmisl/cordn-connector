@@ -1,11 +1,11 @@
 // The whole path with nothing faked but the relay: a real Cordn server, the official client as the
-// channel's admin, and the built connector as the bot. Everything stays on this computer, except
-// that --github also asks GitHub for the newest commits.
+// channel's admin, a real git repository, and the built connector as the bot. Everything stays on this
+// computer, except that --github also reads the commits of awesome-blood from GitHub.
 //
 //   node e2e/e2e.mjs PATH_TO_CONNECTOR PATH_TO_CORDN_CHECKOUT [--github]
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -67,7 +67,9 @@ try {
   const bot = join(dir, "bot");
   let log = "";
   const connect = async (...args) => {
-    const r = await run(connector, args, { CORDN_NSEC: nsec, CORDN_LINK: `https://example.com/#${link}?m=abc`, CONNECTOR_DIR: bot, CORDN_BIN: client });
+    // connect("once") or, with extra settings, connect(["once"], { NAME: "value" })
+    const [words, extra] = Array.isArray(args[0]) ? args : [args, {}];
+    const r = await run(connector, words, { ...extra, CORDN_NSEC: nsec, CORDN_LINK: `https://example.com/#${link}?m=abc`, CONNECTOR_DIR: bot, CORDN_BIN: client });
     log += r.out;
     return r;
   };
@@ -99,13 +101,48 @@ try {
   seen = await admin("messages room");
   expect("it catches up after a change of members", r.code === 0 && seen.includes("after a change of members"), [r, seen]);
 
+  // Changes land on the branch, one of them as a merged pull request with two commits of its own.
+  const work = join(dir, "git/ngmisl/awesome-blood");
+  mkdirSync(work, { recursive: true });
+  const git = async (...args) => {
+    const g = await run("git", ["-C", work, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args]);
+    if (g.code !== 0) throw new Error(`git ${args}: ${g.out}`);
+    return g.out.trim();
+  };
+  const change = (title) => git("commit", "-q", "--allow-empty", "-m", title);
+  // Sends git to that folder instead of github.com.
+  const local = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.file://${join(dir, "git")}/.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/" };
+  const check = (...args) => connect(["once", ...args], local);
+  const posts = async () => (await admin("messages room")).split("🔴 Awesome Blood updated").slice(1).map((t) => t.split("\n[")[0].trim());
+
+  await git("init", "-q", "-b", "master");
+  await change("Start");
+  r = await check();
+  expect("the first check posts nothing", r.code === 0 && r.out.includes("Starting now") && (await posts()).length === 0, r);
+  await change('Add "quotes" & $HOME');
+  await git("checkout", "-q", "-b", "pr");
+  await change("wip 1");
+  await change("wip 2");
+  await git("checkout", "-q", "master");
+  await git("merge", "-q", "--no-ff", "-m", "Merge pull request #7 from ada/regex\n\nAdd a regex library", "pr");
+  r = await check();
+  seen = await posts();
+  expect("it posts what landed, and a merge once", r.code === 0 && seen.length === 1 && seen[0].startsWith(', 2 changes:\n• Add "quotes" & $HOME\n• Add a regex library\nhttps://github.com/ngmisl/awesome-blood/compare/'), [r, seen]);
+  r = await check();
+  expect("it posts it once", r.code === 0 && (await posts()).length === 1, r);
+  await git("checkout", "-q", "--orphan", "new");
+  await change("Fresh start");
+  await git("branch", "-q", "-M", "master");
+  r = await check();
+  seen = await posts();
+  expect("a rewritten history gives one short post", r.code === 0 && seen.length === 2 && seen[1].startsWith(": Fresh start, and more\n"), [r, seen]);
+  await git("branch", "-q", "-m", "gone");
+  r = await check();
+  expect("a missing branch is explained", r.code === 1 && r.out.includes("couldn't find remote ref"), r);
+
   if (github) {
-    r = await connect("once", "--since", "aa24157");
-    seen = await admin("messages room");
-    expect("it posts what landed on GitHub", r.code === 0 && /Awesome Blood updated, \d+ changes:\n• Add blood-browser\n/.test(seen), [r, seen]);
-    r = await connect("once");
-    const again = await admin("messages room");
-    expect("it posts it once", r.code === 0 && again === seen && again.split("Awesome Blood updated").length === 2, [r, again]);
+    r = await connect("preview", "--since", "aa24157");
+    expect("it reads the real awesome-blood from GitHub", r.code === 0 && /updated, \d+ changes:\n• Add blood-browser\n/.test(r.out), r);
   }
 
   await admin(`remove-member room ${botPub}`);
@@ -131,7 +168,7 @@ try {
 
   // The key must not be readable anywhere: not in the output, and not in a file.
   const secrets = [nsec, botKey.toString("hex")];
-  const files = readdirSync(bot).map((f) => join(bot, f));
+  const files = readdirSync(bot, { recursive: true }).map((f) => join(bot, f)).filter((f) => statSync(f).isFile());
   expect("the key is in no output and in no file", !secrets.some((s) => log.includes(s) || files.some((f) => readFileSync(f, "latin1").includes(s))));
   expect("only this user can read the bot's folder", (statSync(bot).mode & 0o077) === 0, statSync(bot).mode);
 

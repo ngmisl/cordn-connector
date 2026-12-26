@@ -24,33 +24,33 @@ pub layer CordnClient(client: Client): Cordn needs { std.sys.Process, std.sys.En
 }
 
 fn call(client: Client, command: str) -> str needs { std.sys.Process, std.sys.Env } fails { CordnError, std.sys.IoError } {
-    let cmd = std.sys.command(client.program)
     // The key goes through a pipe: arguments show up in the process list, and files stay behind.
-    let args = ["--private-key-file", "/dev/stdin", "--state-file", client.state.clone(), "--command", command.clone()]
-    for a in args { std.sys.arg(mut cmd, a) }
-    if client.group.server.len() > 0 {
-        std.sys.arg(mut cmd, "--server-pubkey")
-        std.sys.arg(mut cmd, client.group.server)
-    }
-    for relay in client.group.relays {
-        std.sys.arg(mut cmd, "--relay")
-        std.sys.arg(mut cmd, relay)
-    }
-    let env: Vec<str> = []
-    for (name, value) in std.sys.Env.vars() {
-        if name != "CORDN_NSEC" && name != "CONNECTOR_GITHUB_TOKEN" { env.push("$name=$value") }
-    }
-    cmd.env = .Some(env)
-    std.sys.timeout(mut cmd, TIME_LIMIT_NS)
-
-    let child = std.sys.spawn_stdin(cmd)?
-    try { child.write_all(client.key)? } catch { e => { child.abort(); fail e } }
-    let out = child.close()?
+    let args = ["--private-key-file", "/dev/stdin", "--state-file", client.state.clone(), "--command", command.clone()].to_vec()
+    if client.group.server.len() > 0 { args.push("--server-pubkey"); args.push(client.group.server.clone()) }
+    for relay in client.group.relays { args.push("--relay"); args.push(relay.clone()) }
+    let out = run_program(client.program, args, client.key)?
     if out.timed_out { fail CordnError { why: "no answer from the Cordn server in time" } }
     match out.status {
         .Code { code: 0 } => out.stdout.clone()
         _ => fail CordnError { why: reason(out.stderr) }
     }
+}
+
+/// Runs a program without the bot's key among its environment variables.
+pub fn run_program(program: str, args: Vec<str>, input: str) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let env: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        if name != "CORDN_NSEC" && name != "GIT_TERMINAL_PROMPT" { env.push("$name=$value") }
+    }
+    // Git must fail rather than wait for somebody to type a password.
+    env.push("GIT_TERMINAL_PROMPT=0")
+    cmd.env = .Some(env)
+    std.sys.timeout(mut cmd, TIME_LIMIT_NS)
+    let child = std.sys.spawn_stdin(cmd)?
+    if input.len() > 0 { try { child.write_all(input)? } catch { e => { child.abort(); fail e } } }
+    child.close()?
 }
 
 /// The client's own message, without the program trace and the JSON log lines around it.

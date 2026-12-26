@@ -17,19 +17,19 @@ https://github.com/ngmisl/awesome-blood/compare/aa24157...403b5ca
 On every check, the bot:
 
 1. **Looks whether it is in the channel.** If it isn't, it asks to join. An admin of the channel has to approve that once. If the bot is removed later, it asks again.
-2. **Asks GitHub for the newest commits.** Everything that landed since the last post becomes one message. A merged pull request counts once, with its title.
+2. **Reads the newest commits with git.** Everything that landed since the last post becomes one message. A merged pull request counts once, with its title.
 3. **Posts, then remembers where it was.** What lands while the bot waits for its approval is posted after it.
 
 Cordn chats are end-to-end encrypted. Blood has no library for that encryption (MLS), so the official client, [`@cordn/cli`](https://www.npmjs.com/package/@cordn/cli), does it. The connector runs it for every check.
 
 ## Set up
 
-Needs Linux, [Blood](https://github.com/anomalyco/blood) 0.0.23 with Clang 16 or newer, and Node.js 20.12 or newer. The bot keeps encryption state, so it needs a computer that keeps its files. GitHub Actions doesn't.
+Needs Linux, [Blood](https://github.com/anomalyco/blood) 0.0.23 with Clang 16 or newer, Node.js 20.12 or newer, and git. The bot keeps encryption state, so it needs a computer that keeps its files. GitHub Actions doesn't.
 
 ```sh
 git clone https://github.com/ngmisl/cordn-connector && cd cordn-connector
 npm ci --ignore-scripts
-blood pkg fetch && blood build -o cordn_connector
+blood build -o cordn_connector
 
 # Settings. The file already holds the invite link of the Awesome Blood channel.
 umask 077
@@ -71,7 +71,7 @@ The first check only notes where the branch is. To post older changes too, add `
 `cordn-connector.service` is a systemd unit. It expects this folder at `/opt/cordn-connector`, Node.js in the system path, and a user account for the bot alone:
 
 ```sh
-sudo useradd --system --shell /usr/sbin/nologin cordn-connector
+sudo useradd --system --home-dir /var/lib/cordn-connector --shell /usr/sbin/nologin cordn-connector
 sudo install -m 600 .env /etc/cordn-connector.env
 sudo cp cordn-connector.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now cordn-connector
@@ -95,7 +95,6 @@ sudo chown -R cordn-connector: /var/lib/cordn-connector
 | `CONNECTOR_BRANCH` | Its branch, default `master` |
 | `CONNECTOR_TITLE` | Its name in posts, default `Awesome Blood` |
 | `CONNECTOR_DIR` | Where the bot keeps its memory, default `~/.local/state/cordn-connector` |
-| `CONNECTOR_GITHUB_TOKEN` | Only if GitHub answers 403. For a public repository, a token without any permissions is enough |
 | `CORDN_BIN` | The Cordn client, default `node_modules/.bin/cordn` |
 
 ## Good to know
@@ -106,20 +105,20 @@ sudo chown -R cordn-connector: /var/lib/cordn-connector
 - **The bot is a full member.** It receives all messages of the channel and stores them encrypted in its folder. The connector never uses them and never answers.
 - **Only the channel in the link counts.** If a stranger adds the bot to another group, it doesn't post there.
 - **A post can appear twice, but none gets lost.** That happens if the bot is stopped, or the connection drops, in the moment between sending and noting it down.
-- **It connects directly.** A network that routes its traffic through stand-in addresses, such as 198.18.0.1, works. A proxy that is only set in `HTTPS_PROXY` is not used.
-- **It looks at the newest 50 commits.** If more landed since the last post, or the branch was rewritten, the post names the newest change and links to the list.
-- **Blood is pre-alpha,** and its TLS library is unaudited. It is used only to read public data from GitHub.
+- **Git does the connecting,** so its settings and proxies apply. If your shell needs `HTTPS_PROXY` to reach GitHub, the service needs it too: add that line to `/etc/cordn-connector.env`.
+- **If the branch is rewritten,** for example by a force push, the post names the newest change only.
+- **Blood is pre-alpha.** The connector uses none of its network or encryption code: git and the Cordn client do that work.
 
 ## Tests
 
 ```sh
-blood test                                                # the logic, with stand-ins for GitHub and Cordn
+blood test                                                # the logic, with stand-ins for git and Cordn
 git clone https://github.com/Cordn-msg/cordn ../cordn     # the server is not on npm
 (cd ../cordn && npx pnpm@10.17.1 install --frozen-lockfile --ignore-scripts)
 node e2e/e2e.mjs ./cordn_connector ../cordn --github      # the whole path; needs Node.js 22.18 or newer
 ```
 
-The end-to-end test starts a real Cordn server on your computer. The official client acts as the admin: it creates a channel, approves the bot, removes it and approves it again. It uses throwaway keys and never contacts a real chat. `--github` reads the real commits of awesome-blood, and can be left out.
+The end-to-end test starts a real Cordn server on your computer. The official client acts as the admin: it creates a channel, approves the bot, removes it and approves it again. It uses throwaway keys and never contacts a real chat. The commits come from a throwaway repository. `--github` also reads the real awesome-blood, and can be left out.
 
 ## Licence
 

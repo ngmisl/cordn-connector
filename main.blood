@@ -19,8 +19,6 @@ Settings are environment variables:
   CONNECTOR_TITLE   its name in posts, default Awesome Blood
   CONNECTOR_DIR     where the bot keeps its memory and encryption state,
                     default ~/.local/state/cordn-connector
-  CONNECTOR_GITHUB_TOKEN
-                    optional, for when GitHub answers 403
   CORDN_BIN         the Cordn client, default node_modules/.bin/cordn
 """
 
@@ -44,8 +42,7 @@ pub fn parse(args: [str]) -> Options fails { Trouble } {
             o.since = value.lower()
         } else if args[i] == "--every" && o.command == "run" {
             o.every = std.text.parse_u64(value) ?? 0
-            // GitHub answers 60 requests an hour without a login.
-            if o.every < 2 || o.every > 1440 { fail Trouble { why: "--every needs minutes, from 2 to 1440" } }
+            if o.every < 1 || o.every > 1440 { fail Trouble { why: "--every needs minutes, from 1 to 1440" } }
         } else { fail Trouble { why: "there is no option ${args[i]} for ${o.command}" } }
         i += 2
     }
@@ -62,7 +59,6 @@ pub fn read_source() -> Source needs { std.sys.Env } fails { Trouble } {
         title: setting("CONNECTOR_TITLE", "Awesome Blood"),
         repo: setting("CONNECTOR_REPO", "ngmisl/awesome-blood"),
         branch: setting("CONNECTOR_BRANCH", "master"),
-        token: setting("CONNECTOR_GITHUB_TOKEN", ""),
     }
     // Both become part of a web address.
     if !is_name(from.repo) || std.text.split(from.repo, "/").len() != 2 { fail Trouble { why: "CONNECTOR_REPO must look like owner/name" } }
@@ -97,12 +93,11 @@ fn make_private(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.create_dir_mode(dir, 0o700)?
 }
 
-fn preview(from: Source, since: str) needs { std.sys.Stdio, http.Client } fails { std.sys.IoError, Trouble } {
-    let commits = fetch_commits(from)?
-    if commits.is_empty() { std.sys.Stdio.write_out("The branch has no commits.\n")?; return }
+fn preview(from: Source, since: str) needs { std.sys.Stdio, Commits } fails { std.sys.IoError, Trouble } {
+    let commits = Commits.newest()?
     let last = if since.len() > 0 { find_commit(commits, since)? }
-        else if commits[0].parents.is_empty() { "" }
-        else { commits[0].parents[0].sha.clone() }
+        else if commits.len() < 2 { "" }
+        else { commits[1].sha.clone() }
     if last == commits[0].sha { std.sys.Stdio.write_out("Nothing landed after that commit.\n")?; return }
     std.sys.Stdio.write_out("${announce(from, commits, last)}\n")?
 }
@@ -117,16 +112,21 @@ pub fn post(group: Group, path: str, text: str)
     std.sys.Stdio.write_out("Posted.\n")?
 }
 
-fn work(args: [str]) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client }
+fn work(args: [str]) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
     fails { CordnError, std.sys.IoError, Trouble }
 {
     let o = parse(args)?
     let from = read_source()?
-    if o.command == "preview" { return preview(from, o.since)? }
+    let dir = state_dir()
+    let history = "$dir/${std.text.replace(from.repo, "/", "_")}.git"
+    if o.command == "preview" {
+        make_private(dir)?
+        provide { GitCommits(from.clone(), history) } { preview(from, o.since)? }
+        return
+    }
 
     let key = read_key()?
     let group = read_group()?
-    let dir = state_dir()
     make_private(dir)?
     // Two connectors at once would post everything twice.
     let lock = std.sys.Fs.open("$dir/connector.lock", std.sys.OpenHow.ReadWriteCreate)?
@@ -136,7 +136,7 @@ fn work(args: [str]) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clo
     }
 
     let path = "$dir/connector.json"
-    provide { CordnClient(Client { program: setting("CORDN_BIN", "node_modules/.bin/cordn"), key, state: "$dir/session.json", group: group.clone() }) } {
+    provide { CordnClient(Client { program: setting("CORDN_BIN", "node_modules/.bin/cordn"), key, state: "$dir/session.json", group: group.clone() }), GitCommits(from.clone(), history) } {
         if o.command == "post" { post(group, path, o.text)? }
         else if o.command == "once" { check(from, group, path, o.since)? }
         else {
@@ -160,11 +160,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         std.sys.Stdio.eprintln(USAGE)
         return if args.len() == 0 { 2 } else { 0 }
     }
-    // Some machines route their traffic through stand-in addresses such as 198.18.0.1, which count as
-    // private. That is safe to allow: the only host is api.github.com, over HTTPS, and whoever answers
-    // must show GitHub's certificate before anything is sent.
-    let network = http.ClientFetchConfig { allow_private_ips: true }
-    let why = provide { std.sys.Host, http.DnsLookup, http.ClientFetch(network) } {
+    let why = provide { std.sys.Host } {
         try { work(args)?; "" } catch {
             CordnError { why } | Trouble { why } => why.clone()
             std.sys.IoError { kind, path } => "$path: $kind"

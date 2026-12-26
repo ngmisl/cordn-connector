@@ -40,29 +40,29 @@ test "refuses broken invite links" {
     for text in bad { try { let _ = read_link(text)?; std.test.fail_msg(text) } catch { BadText { .. } => {} } }
 }
 
-fn commit(sha: str, message: str, parents: Vec<str>) -> Commit {
-    Commit { sha: sha.clone(), commit: Body { message: message.clone() }, parents: parents.map({ p => Parent { sha: p.clone() } }) }
-}
+fn commit(sha: str, message: str) -> Commit { Commit { sha: sha.clone(), message: message.clone() } }
 
 fn source() -> Source { Source { title: "Awesome Blood", repo: "ngmisl/awesome-blood", branch: "master" } }
 
-test "one change, several changes, and a merged pull request" {
-    let old = commit("aaaaaaaa1", "Start", [])
-    let one = commit("bbbbbbbb2", "Add blood-browser\n\nIt is new.", ["aaaaaaaa1"])
-    assert announce(source(), [one.clone(), old.clone()], "aaaaaaaa1")
-        == "🔴 Awesome Blood updated: Add blood-browser\nhttps://github.com/ngmisl/awesome-blood/commit/bbbbbbb"
+test "git's log is read, whatever is in the messages" {
+    let list = read_log("bbb\nAdd X\n\nMore\nlines\n\0aaa\n\0")
+    assert list.len() == 2 && list[0].sha == "bbb" && list[0].message == "Add X\n\nMore\nlines\n"
+    assert list[1].sha == "aaa" && title_of(list[1].message) == "(no title)"
+    assert read_log("").is_empty()
+}
 
-    // The two commits of the pull request are in the list too, but only the merge is announced.
-    let merge = commit("eeeeeeee5", "Merge pull request #7 from ada/regex\n\nAdd a regex library", ["bbbbbbbb2", "dddddddd4"])
-    let list: Vec<Commit> = [merge, commit("dddddddd4", "wip 2", ["cccccccc3"]), commit("cccccccc3", "wip", ["aaaaaaaa1"]), one, old]
+test "one change, several changes, and a merged pull request" {
+    let list = [commit("cccccccc3", "Merge pull request #7 from ada/regex\n\nAdd a regex library"), commit("bbbbbbbb2", "Add blood-browser\n\nIt is new."), commit("aaaaaaaa1", "Start")].to_vec()
+    assert announce(source(), list, "bbbbbbbb2")
+        == "🔴 Awesome Blood updated: Add a regex library\nhttps://github.com/ngmisl/awesome-blood/commit/ccccccc"
     assert announce(source(), list, "aaaaaaaa1")
-        == "🔴 Awesome Blood updated, 2 changes:\n• Add blood-browser\n• Add a regex library\nhttps://github.com/ngmisl/awesome-blood/compare/aaaaaaa...eeeeeee"
+        == "🔴 Awesome Blood updated, 2 changes:\n• Add blood-browser\n• Add a regex library\nhttps://github.com/ngmisl/awesome-blood/compare/aaaaaaa...ccccccc"
 }
 
 test "a rewritten history gives one short post, and a long list is cut" {
     let list: Vec<Commit> = []
     let i: u64 = 30
-    while i > 0 { list.push(commit("commit-${i + 100}", "Change $i", ["commit-${i + 99}"])); i -= 1 }
+    while i > 0 { list.push(commit("commit-${i + 100}", "Change $i")); i -= 1 }
     assert announce(source(), list, "gone")
         == "🔴 Awesome Blood updated: Change 30, and more\nhttps://github.com/ngmisl/awesome-blood/commits/master"
     let text = announce(source(), list, "commit-110")
@@ -120,29 +120,36 @@ layer FakeCordn: Cordn, Admin {
     }
 }
 
-fn branch_is(commits: Vec<Commit>) needs { http.ClientStubCtrl } {
-    http.ClientStubCtrl.clear_routes()
-    http.ClientStubCtrl.on_get("/repos/ngmisl/awesome-blood/commits", 200, std.json.encode(commits))
+/// A stand-in for git.
+service Branch { fn becomes(commits: Vec<Commit>) }
+
+layer FakeCommits: Commits, Branch {
+    let now: std.sync.Shared<std.sync.Mutex<Vec<Commit>>> = std.sync.Shared.new_mutex<Vec<Commit>>([])
+    fn becomes(commits: Vec<Commit>) { std.sync.Shared.with_mutex(now, { mut c => c = commits.clone() }) }
+    fn newest() -> Vec<Commit> fails { Trouble } {
+        let commits = std.sync.Shared.with_mutex(now, { c => c.clone() })
+        if commits.is_empty() { fail Trouble { why: "git: fatal: no network" } }
+        commits
+    }
 }
 
 test "asks to join, waits, posts what landed meanwhile, and posts it once" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, FakeCordn, http.Client.Stub(.empty()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, FakeCordn, FakeCommits } {
         let group = Group { id: GID, server: "", relays: [] }
-        let c1 = commit("aaaaaaaa1", "Start", [])
-        let c2 = commit("bbbbbbbb2", "Add \"quotes\" and \\", ["aaaaaaaa1"])
+        let c1 = commit("aaaaaaaa1", "Start")
+        let c2 = commit("bbbbbbbb2", "Add \"quotes\" and \\")
         std.sys.Clock.Test.advance(std.time.seconds(1000))
 
-        // GitHub is down, but the bot already asks to join.
-        http.ClientStubCtrl.on_get("/repos/ngmisl/awesome-blood/commits", 500, "")
+        // Git has no network, but the bot already asks to join.
         try { check(source(), group, "/m.json", "")?; assert false } catch { Trouble { .. } => {}, _ => ? }
         assert Admin.asked() == 1
 
-        branch_is([c1.clone()])
+        Branch.becomes([c1.clone()])
         check(source(), group, "/m.json", "")?
         assert Admin.asked() == 1 && load_memory("/m.json")?.last == "aaaaaaaa1"
 
         // Not approved yet: no post, and no second request.
-        branch_is([c2.clone(), c1.clone()])
+        Branch.becomes([c2.clone(), c1.clone()])
         check(source(), group, "/m.json", "")?
         assert Admin.asked() == 1 && Admin.sent().is_empty()
 
@@ -167,10 +174,10 @@ test "asks to join, waits, posts what landed meanwhile, and posts it once" {
 }
 
 test "asks again when it was removed, and never posts to a stranger's group" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, FakeCordn, http.Client.Stub(.empty()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, FakeCordn, FakeCommits } {
         let group = Group { id: GID, server: "", relays: [] }
         std.sys.Clock.Test.advance(std.time.seconds(1000))
-        branch_is([commit("bbbbbbbb2", "Two", ["aaaaaaaa1"]), commit("aaaaaaaa1", "One", [])])
+        Branch.becomes([commit("bbbbbbbb2", "Two"), commit("aaaaaaaa1", "One")])
 
         Admin.approve("someone-elses-group")
         check(source(), group, "/m.json", "aaaaaaaa1")?
@@ -194,10 +201,10 @@ test "asks again when it was removed, and never posts to a stranger's group" {
 }
 
 test "an invitation it can't use does not stop it" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, FakeCordn, http.Client.Stub(.empty()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, FakeCordn, FakeCommits } {
         let group = Group { id: GID, server: "", relays: [] }
         std.sys.Clock.Test.advance(std.time.seconds(1000))
-        branch_is([commit("aaaaaaaa1", "One", [])])
+        Branch.becomes([commit("aaaaaaaa1", "One")])
         // One for another client with the same key, or a broken one from a stranger.
         Admin.add_unusable(if seed % 2 == 0 { "No local key package matches welcome reference bad" } else { "Expected MLS welcome message" })
         check(source(), group, "/m.json", "")?
@@ -215,18 +222,6 @@ test "a damaged memory file stops the bot instead of starting over" {
     }
 }
 
-test "GitHub errors are explained" {
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_get("/repos/ngmisl/awesome-blood/commits", 403, "{}")
-        try { let _ = fetch_commits(source())?; assert false } catch { Trouble { why } => { assert why.contains("403 for ngmisl/awesome-blood") && why.contains("CONNECTOR_GITHUB_TOKEN") } }
-        assert http.ClientStubCtrl.requests()[0].headers.get("Authorization").is_none()
-        let from = source()
-        from.token = "secret"
-        try { let _ = fetch_commits(from)?; assert false } catch { Trouble { why } => { assert !why.contains("secret") } }
-        assert http.ClientStubCtrl.requests()[1].headers.get("Authorization") == .Some("Bearer secret")
-    }
-}
-
 test "the client's message is found in a program trace" {
     assert reason("/x/cli.js:9\n  throw new Error(\n  ^\n\nError: Unknown relay\n    at main (/x/cli.js:9)\n\nNode.js v22.24.0\n") == "Error: Unknown relay"
     assert reason("warning: a\nUnknown group alias: x\n") == "Unknown group alias: x"
@@ -237,7 +232,7 @@ test "options" {
     assert parse(["run"])?.every == 5
     assert parse(["run", "--every", "10", "--since", "ABCDEF1"])?.since == "abcdef1"
     assert parse(["post", "hi there"])?.text == "hi there"
-    let bad: Vec<Vec<str>> = [[], ["go"], ["post"], ["post", " "], ["post", "a", "b"], ["run", "--every"], ["run", "--every", "1"],
+    let bad: Vec<Vec<str>> = [[], ["go"], ["post"], ["post", " "], ["post", "a", "b"], ["run", "--every"], ["run", "--every", "0"],
         ["once", "--every", "5"], ["once", "--since", "abc"], ["once", "extra"]]
     for args in bad { try { let _ = parse(args.view_of())?; std.test.fail_msg(std.text.join(args, " ")) } catch { Trouble { .. } => {} } }
 }

@@ -101,12 +101,12 @@ fn field(output: str, label: str) -> str {
 
 /// One check: join if needed, then post what landed since the last post.
 pub fn check(from: Source, group: Group, path: str, since: str)
-    needs { Cordn, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    needs { Cordn, Commits, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { CordnError, std.sys.IoError, Trouble }
 {
     let memory = load_memory(path)?
     // First the commits: the starting point must not wait for the approval.
-    let found = try fetch_commits(from)
+    let found = try Commits.newest()
     if found is .Ok(commits) {
         if commits.is_empty() { fail Trouble { why: "the branch ${from.branch} has no commits" } }
         if since.len() > 0 { memory.last = find_commit(commits, since)? }
@@ -117,7 +117,7 @@ pub fn check(from: Source, group: Group, path: str, since: str)
         save(path, memory)?
     }
 
-    // The channel is checked even when GitHub does not answer.
+    // The channel is checked even when git gets no answer.
     let joined = in_channel(group, path, mut memory)?
     let commits = found?
     if commits[0].sha == memory.last { return }

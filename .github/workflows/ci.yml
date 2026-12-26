@@ -27,7 +27,7 @@ jobs:
           mkdir "$RUNNER_TEMP/blood"
           tar -xzf "$tar" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
-      - run: blood pkg fetch && blood check && blood test
+      - run: blood check && blood test
       - run: blood build -o cordn_connector
       - run: npm ci --ignore-scripts
       - name: Get the Cordn server
@@ -38,5 +38,3 @@ jobs:
           npx -y pnpm@10.17.1 install --frozen-lockfile --ignore-scripts
       # A local server, a throwaway key and a throwaway channel: nothing is posted anywhere real.
       - run: node e2e/e2e.mjs ./cordn_connector "$RUNNER_TEMP/cordn" --github
-        env:
-          CONNECTOR_GITHUB_TOKEN: ${{ github.token }}

@@ -78,7 +78,12 @@ sudo systemctl daemon-reload && sudo systemctl enable --now cordn-connector
 journalctl -u cordn-connector -f
 ```
 
-The service has its own memory in `/var/lib/cordn-connector`. If you tried the bot by hand before, move `~/.local/state/cordn-connector` there first and give it to the new user, or the service has to be approved again.
+The service has its own memory in `/var/lib/cordn-connector`. If you tried the bot by hand before, move its folder there before you start the service, or it has to be approved again:
+
+```sh
+sudo mv ~/.local/state/cordn-connector /var/lib/cordn-connector
+sudo chown -R cordn-connector: /var/lib/cordn-connector
+```
 
 ## Settings
 
@@ -101,6 +106,7 @@ The service has its own memory in `/var/lib/cordn-connector`. If you tried the b
 - **The bot is a full member.** It receives all messages of the channel and stores them encrypted in its folder. The connector never uses them and never answers.
 - **Only the channel in the link counts.** If a stranger adds the bot to another group, it doesn't post there.
 - **A post can appear twice, but none gets lost.** That happens if the bot is stopped, or the connection drops, in the moment between sending and noting it down.
+- **It connects directly.** A network that routes its traffic through stand-in addresses, such as 198.18.0.1, works. A proxy that is only set in `HTTPS_PROXY` is not used.
 - **It looks at the newest 50 commits.** If more landed since the last post, or the branch was rewritten, the post names the newest change and links to the list.
 - **Blood is pre-alpha,** and its TLS library is unaudited. It is used only to read public data from GitHub.
 

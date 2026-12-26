@@ -160,7 +160,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         std.sys.Stdio.eprintln(USAGE)
         return if args.len() == 0 { 2 } else { 0 }
     }
-    let why = provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+    // Some machines route their traffic through stand-in addresses such as 198.18.0.1, which count as
+    // private. That is safe to allow: the only host is api.github.com, over HTTPS, and whoever answers
+    // must show GitHub's certificate before anything is sent.
+    let network = http.ClientFetchConfig { allow_private_ips: true }
+    let why = provide { std.sys.Host, http.DnsLookup, http.ClientFetch(network) } {
         try { work(args)?; "" } catch {
             CordnError { why } | Trouble { why } => why.clone()
             std.sys.IoError { kind, path } => "$path: $kind"

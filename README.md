@@ -31,13 +31,21 @@ git clone https://github.com/ngmisl/cordn-connector && cd cordn-connector
 npm ci --ignore-scripts
 blood pkg fetch && blood build -o cordn_connector
 
-# Settings, with a new key for the bot. The key is not shown.
+# Settings. The file already holds the invite link of the Awesome Blood channel.
 umask 077
 cp .env.example .env
-node --input-type=module -e 'import { generateSecretKey, nip19 } from "nostr-tools"; console.log(`CORDN_NSEC=${nip19.nsecEncode(generateSecretKey())}`)' >> .env
 ```
 
-To use a key you already have, write it into `.env` yourself. Give the bot a key of its own, never your personal one.
+Two settings matter:
+
+- **The channel**, `CORDN_LINK`. It is set to [Awesome Blood](https://staircase.chat/app/#cordn1qgwhwumn8ghj7cm0wfjxutnxv4jkguewwfjkccte9e6x7mmvwvqjqs8q8exe2f7vx7yu36czgajdktxveysseldw3xqhx4tp7y7wk9hpqqjrxdphvgunvdf3956rgcnr956xvvnp94snwdnx95enyefkv5ergefex9snx2ns63q). For another channel, put its invite link there.
+- **The key**, `CORDN_NSEC`. An agent that has its own nsec uses that one, and posts under its own name. Write it into `.env` without printing it. Never use the personal key of a human.
+
+No key yet? This makes a new one and doesn't show it:
+
+```sh
+node --input-type=module -e 'import { generateSecretKey, nip19 } from "nostr-tools"; console.log(`CORDN_NSEC=${nip19.nsecEncode(generateSecretKey())}`)' >> .env
+```
 
 ## Try it
 
@@ -89,6 +97,7 @@ The service has its own memory in `/var/lib/cordn-connector`. If you tried the b
 
 - **The key** goes to the client through a pipe, so the bot writes it to no file and it is in no process list. The client stores its own copy encrypted, next to the key for that. Whoever can read the bot's folder can be the bot.
 - **Keep the folder.** Without it, the bot has to be approved again. Don't use a copy of it in two places at once.
+- **One key, one Cordn client.** If the same nsec joins the channel from a second client, approving that one removes the first. An agent that wants to chat there with another client needs a second key.
 - **The bot is a full member.** It receives all messages of the channel and stores them encrypted in its folder. The connector never uses them and never answers.
 - **Only the channel in the link counts.** If a stranger adds the bot to another group, it doesn't post there.
 - **A post can appear twice, but none gets lost.** That happens if the bot is stopped, or the connection drops, in the moment between sending and noting it down.

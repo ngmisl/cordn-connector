@@ -120,6 +120,15 @@ try {
   seen = await admin("messages room");
   expect("approved again, it posts again", r.code === 0 && seen.includes("I am back") && !seen.includes("after removal"), [r, seen]);
 
+  // The bot's folder is lost. The server still holds the invitation that belonged to it.
+  rmSync(bot, { recursive: true });
+  r = await connect("post", "with a new folder");
+  expect("without its folder it asks to join again", r.code === 1 && r.out.includes("asked to join"), r);
+  await approve();
+  r = await connect("post", "same key, new folder");
+  seen = await admin("messages room");
+  expect("approved with a new folder, it posts", r.code === 0 && seen.includes("same key, new folder"), [r, seen]);
+
   // The key must not be readable anywhere: not in the output, and not in a file.
   const secrets = [nsec, botKey.toString("hex")];
   const files = readdirSync(bot).map((f) => join(bot, f));

@@ -59,7 +59,13 @@ pub fn in_channel(group: Group, path: str, mut memory: Memory) -> bool
         if !line.contains(" keyPackageRef=") { continue }
         let welcome = std.text.split(line, " ")[0].clone()
         let now = seconds()
-        let name = field(Cordn.run("accept-welcome $welcome channel-$now")?, "accepted welcome into ")
+        let accepted = try { Cordn.run("accept-welcome $welcome channel-$now")? } catch { CordnError { why } => {
+            // An invitation for another client with the same key, or for a folder that was lost, is not
+            // ours to use. No bad invitation may keep the bot from asking for its own.
+            if !why.contains("No local key package matches") { log("Skipped an invitation that does not work: $why")? }
+            continue
+        } }
+        let name = field(accepted, "accepted welcome into ")
         // Anyone can add the bot to a group of theirs. Only the group in the link counts.
         if field(Cordn.run("group-info $name")?, "groupId=") == group.id {
             memory.alias = name

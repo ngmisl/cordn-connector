@@ -81,11 +81,12 @@ service Admin {
     fn approve(id: str)
     fn remove()
     fn break_down(on: bool)
+    fn add_unusable(why: str)
     fn sent() -> Vec<str>
     fn asked() -> u64
 }
 
-struct Server { group: str = "", member: bool = false, removed: bool = false, broken: bool = false, sent: Vec<str> = [], asked: u64 = 0 }
+struct Server { group: str = "", member: bool = false, removed: bool = false, broken: bool = false, unusable: str = "", sent: Vec<str> = [], asked: u64 = 0 }
 
 layer FakeCordn: Cordn, Admin {
     let server: std.sync.Shared<std.sync.Mutex<Server>> = std.sync.Shared.new_mutex<Server>(Server {})
@@ -93,6 +94,7 @@ layer FakeCordn: Cordn, Admin {
     fn approve(id: str) { std.sync.Shared.with_mutex(server, { mut s => s.group = id.clone(); s.member = false; s.removed = false }) }
     fn remove() { std.sync.Shared.with_mutex(server, { mut s => s.group = ""; s.removed = true }) }
     fn break_down(on: bool) { std.sync.Shared.with_mutex(server, { mut s => s.broken = on }) }
+    fn add_unusable(why: str) { std.sync.Shared.with_mutex(server, { mut s => s.unusable = why.clone() }) }
     fn sent() -> Vec<str> { std.sync.Shared.with_mutex(server, { s => s.sent.clone() }) }
     fn asked() -> u64 { std.sync.Shared.with_mutex(server, { s => s.asked }) }
 
@@ -101,7 +103,12 @@ layer FakeCordn: Cordn, Admin {
             let words = std.text.split(command, " ")
             if s.broken { .Err("timed out") }
             else if words[0] == "use" { if s.removed { .Err("Group is no longer active because this session was removed: x") } else { .Ok("selected group") } }
-            else if words[0] == "fetch-welcomes" { .Ok(if s.group.len() > 0 && !s.member { "srv:ref:1 keyPackageRef=ref at=1\n" } else { "(none)\n" }) }
+            else if words[0] == "fetch-welcomes" { 
+                let list = if s.unusable.len() > 0 { "srv:bad:1 keyPackageRef=bad at=1\n" } else { "" }
+                if s.group.len() > 0 && !s.member { list.push("srv:ref:1 keyPackageRef=ref at=1\n") }
+                .Ok(if list.len() > 0 { list } else { "(none)\n" })
+            }
+            else if words[0] == "accept-welcome" && words[1] == "srv:bad:1" { .Err(s.unusable.clone()) }
             else if words[0] == "accept-welcome" { s.member = true; .Ok("accepted welcome into ${words[2]} name=X\n") }
             else if words[0] == "group-info" { .Ok("alias=x\ngroupId=${s.group}\ncursor=1\n") }
             else if words[0] == "request-join" { s.asked += 1; .Ok("stored join request\n") }
@@ -183,6 +190,21 @@ test "asks again when it was removed, and never posts to a stranger's group" {
         Admin.approve(GID)
         post(group, "/m.json", "hello")?
         assert Admin.sent().len() == 2 && Admin.sent()[1].ends_with(" \"hello\"")
+    }
+}
+
+test "an invitation it can't use does not stop it" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, FakeCordn, http.Client.Stub(.empty()) } {
+        let group = Group { id: GID, server: "", relays: [] }
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        branch_is([commit("aaaaaaaa1", "One", [])])
+        // One for another client with the same key, or a broken one from a stranger.
+        Admin.add_unusable(if seed % 2 == 0 { "No local key package matches welcome reference bad" } else { "Expected MLS welcome message" })
+        check(source(), group, "/m.json", "")?
+        assert Admin.asked() == 1
+        Admin.approve(GID)
+        check(source(), group, "/m.json", "")?
+        assert load_memory("/m.json")?.alias.len() > 0
     }
 }
 

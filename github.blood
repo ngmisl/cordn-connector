@@ -1,0 +1,107 @@
+namespace cordn_connector
+
+/// Something the user should know or fix, in words.
+@derive(Show, Eq)
+pub struct Trouble { why: str }
+
+@derive(std.Json)
+struct Parent { sha: str }
+@derive(std.Json)
+struct Body { message: str }
+@derive(std.Json)
+pub struct Commit { sha: str, commit: Body, parents: Vec<Parent> }
+
+pub struct Source {
+    title: str,
+    repo: str,
+    branch: str,
+    /// Optional. Without it GitHub answers 60 requests an hour for each internet address.
+    token: str = "",
+}
+
+/// The newest commits of the branch, newest first.
+pub fn fetch_commits(from: Source) -> Vec<Commit> needs { http.Client } fails { Trouble } {
+    try { ask_github(from)? } catch {
+        http.ClientError.Request { kind, .. } => fail Trouble { why: "could not reach GitHub: $kind" }
+        http.ClientError.Response { status, kind, .. } => {
+            let hint = if status == 403 || status == 429 { "Too many requests from this internet address: wait, or set CONNECTOR_GITHUB_TOKEN" }
+                else if status == 401 { "CONNECTOR_GITHUB_TOKEN is not valid" }
+                else if status == 404 { "Check CONNECTOR_REPO and CONNECTOR_BRANCH" }
+                else { "$kind" }
+            fail Trouble { why: "GitHub answered $status for ${from.repo}, branch ${from.branch}. $hint" }
+        }
+        _ => fail Trouble { why: "could not build the request to GitHub" }
+    }
+}
+
+fn ask_github(from: Source) -> Vec<Commit> needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.get("https://api.github.com/repos/${from.repo}/commits?sha=${from.branch}&per_page=50")
+        .with_header("User-Agent", "cordn-connector")?
+        .with_header("Accept", "application/vnd.github+json")?
+    if from.token.len() > 0 { req = req.with_bearer(from.token)? }
+    http.Client.execute(req)?.filter_status_ok()?.json<Vec<Commit>>()?
+}
+
+/// The commits that landed on the branch after `last`, newest first. A merge counts once, without
+/// the commits it brought in. None if `last` is not among them, as after a force push.
+pub fn landed_since(commits: Vec<Commit>, last: str) -> Option<Vec<Commit>> {
+    let out: Vec<Commit> = []
+    if commits.is_empty() { return .None }
+    let want = commits[0].sha.clone()
+    while want != last {
+        let at = commits.find_index({ c => c.sha == want }) ?? return .None
+        out.push(commits[at].clone())
+        if commits[at].parents.is_empty() { return .None }
+        want = commits[at].parents[0].sha.clone()
+    }
+    .Some(out)
+}
+
+const MAX_TITLE: u64 = 200
+const MAX_LISTED: u64 = 10
+
+/// What a commit is about: its first line, or for "Merge pull request #1 from …" the title below it.
+pub fn title_of(message: str) -> str {
+    let lines: Vec<str> = std.text.lines(message).map({ l => l.trim().clone() }).filter({ l => l.len() > 0 })
+    if lines.is_empty() { return "(no title)" }
+    let at: u64 = if lines[0].starts_with("Merge pull request #") && lines.len() > 1 { 1 } else { 0 }
+    let out = ""
+    for c in lines[at].chars() {
+        if out.len() + 7 > MAX_TITLE { out.push("…"); break }
+        // Control and text-direction characters could make a title look like something else.
+        let hidden = c < 0x20 || (c >= 0x7f && c < 0xa0) || (c >= 0x200b && c <= 0x200f)
+            || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+        std.text.push_char(mut out, if hidden { std.text.Char(0x20) } else { c })
+    }
+    out
+}
+
+/// The chat message for everything that landed after `last`.
+pub fn announce(from: Source, commits: Vec<Commit>, last: str) -> str {
+    let site = "https://github.com/${from.repo}"
+    let head = commits[0]
+    match landed_since(commits, last) {
+        .None => "🔴 ${from.title} updated: ${title_of(head.commit.message)}, and more\n$site/commits/${from.branch}"
+        .Some(landed) => {
+            if landed.len() == 1 { return "🔴 ${from.title} updated: ${title_of(head.commit.message)}\n$site/commit/${short(head.sha)}" }
+            let out = "🔴 ${from.title} updated, ${landed.len()} changes:\n"
+            let listed = std.num.min(landed.len(), MAX_LISTED)
+            let i = landed.len()
+            while i > landed.len() - listed {
+                i -= 1
+                out.push("• ${title_of(landed[i].commit.message)}\n")
+            }
+            if landed.len() > listed { out.push("• and ${landed.len() - listed} more\n") }
+            out.push("$site/compare/${short(last)}...${short(head.sha)}")
+            out
+        }
+    }
+}
+
+fn short(sha: str) -> str { sha[0..std.num.min(sha.len(), 7)].clone() }
+
+/// The full ID of the commit given with --since.
+pub fn find_commit(commits: Vec<Commit>, sha: str) -> str fails { Trouble } {
+    let at = commits.find_index({ c => c.sha.starts_with(sha) }) ?? fail Trouble { why: "commit $sha is not among the newest 50" }
+    commits[at].sha.clone()
+}

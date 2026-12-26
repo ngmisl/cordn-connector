@@ -1,0 +1,4 @@
+node_modules/
+.blood/
+.env
+/cordn_connector

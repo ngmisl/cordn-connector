@@ -1,0 +1,125 @@
+namespace cordn_connector
+
+/// What the connector remembers between checks, in connector.json.
+@derive(std.Json, Show, Eq)
+pub struct Memory {
+    /// The group the rest is about.
+    group: str = "",
+    /// The client's name for the group. Empty while the bot is not in it.
+    alias: str = "",
+    /// When the bot last asked to join, in seconds since 1970. 0 if it hasn't.
+    asked_at: i64 = 0,
+    /// The newest commit that was posted.
+    last: str = "",
+}
+
+pub fn load_memory(path: str) -> Memory needs { std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    if !std.sys.Fs.exists(path)? { return Memory {} }
+    try { std.json.decode<Memory>(std.sys.Fs.read_text(path)?)? } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        _ => fail Trouble { why: "$path is damaged. Fix it, or delete it to start over" }
+    }
+}
+
+fn save(path: str, memory: Memory) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.json.encode(memory))?
+}
+
+fn log(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+fn seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// A join request that nobody answered is sent again after this long. Cordn servers drop old ones.
+const ASK_AGAIN_AFTER: i64 = 7 * 24 * 3600
+
+/// Whether the bot is in the group. If it isn't, it asks to join, and an admin has to approve that.
+pub fn in_channel(group: Group, path: str, mut memory: Memory) -> bool
+    needs { Cordn, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CordnError, std.sys.IoError }
+{
+    if memory.group != group.id {
+        memory.group = group.id.clone()
+        memory.alias = ""
+        memory.asked_at = 0
+    }
+    if memory.alias.len() > 0 {
+        try {
+            // Reads what is new in the group, so this also keeps the encryption state current.
+            let _ = Cordn.run("use ${memory.alias} --watch")?
+            return true
+        } catch { CordnError { why } => {
+            if !why.contains("this session was removed") && !why.contains("Unknown group alias") { fail CordnError { why } }
+        } }
+        log("The bot is no longer in the channel.")?
+        memory.alias = ""
+        memory.asked_at = 0
+        save(path, memory)?
+    }
+
+    for line in std.text.lines(Cordn.run("fetch-welcomes")?) {
+        if !line.contains(" keyPackageRef=") { continue }
+        let welcome = std.text.split(line, " ")[0].clone()
+        let now = seconds()
+        let name = field(Cordn.run("accept-welcome $welcome channel-$now")?, "accepted welcome into ")
+        // Anyone can add the bot to a group of theirs. Only the group in the link counts.
+        if field(Cordn.run("group-info $name")?, "groupId=") == group.id {
+            memory.alias = name
+            save(path, memory)?
+            log("The bot is in the channel.")?
+            return true
+        }
+        log("Someone added the bot to a different group. It won't post there.")?
+        memory.asked_at = 0
+    }
+
+    let now = seconds()
+    if memory.asked_at > 0 && now - memory.asked_at < ASK_AGAIN_AFTER {
+        log("Waiting for an admin of the channel to approve the bot.")?
+        return false
+    }
+    let _ = Cordn.run("gen-kp join-$now --local-only")?
+    let _ = Cordn.run("request-join ${group.id} join-$now")?
+    memory.asked_at = now
+    save(path, memory)?
+    let key = field(Cordn.run("status")?, "stablePubkey: ")
+    log("Not in the channel yet, so the bot asked to join. An admin has to approve it:\n  ${npub(key)}\n  $key")?
+    false
+}
+
+/// The word after `label` in the client's output.
+fn field(output: str, label: str) -> str {
+    for line in std.text.lines(output) {
+        if line.starts_with(label) { return std.text.split(line[label.len()..line.len()].trim(), " ")[0].clone() }
+    }
+    ""
+}
+
+/// One check: join if needed, then post what landed since the last post.
+pub fn check(from: Source, group: Group, path: str, since: str)
+    needs { Cordn, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { CordnError, std.sys.IoError, Trouble }
+{
+    let memory = load_memory(path)?
+    // First the commits: the starting point must not wait for the approval.
+    let found = try fetch_commits(from)
+    if found is .Ok(commits) {
+        if commits.is_empty() { fail Trouble { why: "the branch ${from.branch} has no commits" } }
+        if since.len() > 0 { memory.last = find_commit(commits, since)? }
+        if memory.last.len() == 0 {
+            memory.last = commits[0].sha.clone()
+            log("Starting now. The first post will be the next change after ${short(memory.last)}.")?
+        }
+        save(path, memory)?
+    }
+
+    // The channel is checked even when GitHub does not answer.
+    let joined = in_channel(group, path, mut memory)?
+    let commits = found?
+    if commits[0].sha == memory.last { return }
+    if !joined { log("There are changes to post once the bot is approved.")?; return }
+    let text = announce(from, commits, memory.last)
+    let _ = Cordn.run("send-to ${memory.alias} ${quoted(text)}")?
+    // Saved after sending: a crash in between repeats a post, but never loses one.
+    memory.last = commits[0].sha.clone()
+    save(path, memory)?
+    log("Posted:\n$text")?
+}

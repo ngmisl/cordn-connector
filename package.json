@@ -1,0 +1,8 @@
+{
+  "name": "cordn-connector",
+  "private": true,
+  "description": "Pins the official Cordn client that cordn-connector runs.",
+  "license": "SEE LICENSE IN LICENSE",
+  "engines": { "node": ">=20.12" },
+  "dependencies": { "@cordn/cli": "0.13.0" }
+}

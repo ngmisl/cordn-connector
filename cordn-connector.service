@@ -1,0 +1,25 @@
+# Keeps the connector running, under a user account of its own. See README.md.
+[Unit]
+Description=Posts repository updates to a Cordn chat
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=cordn-connector
+WorkingDirectory=/opt/cordn-connector
+EnvironmentFile=/etc/cordn-connector.env
+Environment=CONNECTOR_DIR=/var/lib/cordn-connector
+StateDirectory=cordn-connector
+StateDirectoryMode=0700
+ExecStart=/opt/cordn-connector/cordn_connector run
+Restart=on-failure
+RestartSec=60
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target

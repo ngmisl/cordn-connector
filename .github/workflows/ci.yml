@@ -1,0 +1,42 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env:
+      BLOOD_VERSION: 0.0.23
+      BLOOD_SHA256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+      # The Cordn server is not on npm, so the end-to-end test runs it from this commit.
+      CORDN_COMMIT: 4b9e6a42ea38b0cc37bcbb8133351e00e868f675
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Install Blood
+        run: |
+          tar="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$tar" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          echo "$BLOOD_SHA256  $tar" | sha256sum --check
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$tar" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: blood pkg fetch && blood check && blood test
+      - run: blood build -o cordn_connector
+      - run: npm ci --ignore-scripts
+      - name: Get the Cordn server
+        run: |
+          git init -q "$RUNNER_TEMP/cordn" && cd "$RUNNER_TEMP/cordn"
+          git fetch -q --depth 1 https://github.com/Cordn-msg/cordn "$CORDN_COMMIT"
+          git checkout -q FETCH_HEAD
+          npx -y pnpm@10.17.1 install --frozen-lockfile --ignore-scripts
+      # A local server, a throwaway key and a throwaway channel: nothing is posted anywhere real.
+      - run: node e2e/e2e.mjs ./cordn_connector "$RUNNER_TEMP/cordn" --github
+        env:
+          CONNECTOR_GITHUB_TOKEN: ${{ github.token }}

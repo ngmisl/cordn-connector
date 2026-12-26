@@ -1,0 +1,69 @@
+namespace cordn_connector
+
+/// The Cordn client refused or failed. `why` is its own message.
+@derive(Show, Eq)
+pub struct CordnError { why: str }
+
+/// The official Cordn client. It holds the bot's key and does all the encryption.
+pub service Cordn {
+    /// Runs one client command and returns what it printed.
+    fn run(command: str) -> str fails { CordnError }
+}
+
+pub struct Client { program: str, key: str, state: str, group: Group }
+
+const TIME_LIMIT_NS: u64 = 120_000_000_000
+
+pub layer CordnClient(client: Client): Cordn needs { std.sys.Process, std.sys.Env } {
+    fn run(command: str) -> str fails { CordnError } {
+        try { call(client, command)? } catch {
+            CordnError { why } => fail CordnError { why }
+            std.sys.IoError { kind, .. } => fail CordnError { why: "could not run ${client.program}: $kind. Did you run npm ci, and is Node.js installed?" }
+        }
+    }
+}
+
+fn call(client: Client, command: str) -> str needs { std.sys.Process, std.sys.Env } fails { CordnError, std.sys.IoError } {
+    let cmd = std.sys.command(client.program)
+    // The key goes through a pipe: arguments show up in the process list, and files stay behind.
+    let args = ["--private-key-file", "/dev/stdin", "--state-file", client.state.clone(), "--command", command.clone()]
+    for a in args { std.sys.arg(mut cmd, a) }
+    if client.group.server.len() > 0 {
+        std.sys.arg(mut cmd, "--server-pubkey")
+        std.sys.arg(mut cmd, client.group.server)
+    }
+    for relay in client.group.relays {
+        std.sys.arg(mut cmd, "--relay")
+        std.sys.arg(mut cmd, relay)
+    }
+    let env: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        if name != "CORDN_NSEC" && name != "CONNECTOR_GITHUB_TOKEN" { env.push("$name=$value") }
+    }
+    cmd.env = .Some(env)
+    std.sys.timeout(mut cmd, TIME_LIMIT_NS)
+
+    let child = std.sys.spawn_stdin(cmd)?
+    try { child.write_all(client.key)? } catch { e => { child.abort(); fail e } }
+    let out = child.close()?
+    if out.timed_out { fail CordnError { why: "no answer from the Cordn server in time" } }
+    match out.status {
+        .Code { code: 0 } => out.stdout.clone()
+        _ => fail CordnError { why: reason(out.stderr) }
+    }
+}
+
+/// The client's own message, without the program trace and the JSON log lines around it.
+pub fn reason(errors: str) -> str {
+    let lines: Vec<str> = std.text.lines(errors).map({ l => l.trim().clone() }).filter({ l => l.len() > 0 && !l.starts_with("{") })
+    if lines.is_empty() { return "no answer from the Cordn server" }
+    let at = lines.find_index({ l => l.starts_with("Error: ") }) ?? lines.len() - 1
+    if lines[at].contains("does not match the identity stored") {
+        return "CORDN_NSEC is not the key that this folder was set up with. Use the old key, or another CONNECTOR_DIR"
+    }
+    if lines[at].contains("Request timed out") { return "no answer from the Cordn server" }
+    lines[at].clone()
+}
+
+/// Puts a text in quotes, so that the client reads it as one argument.
+pub fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }

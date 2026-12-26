@@ -1,0 +1,153 @@
+namespace cordn_connector
+
+// Bech32 (BIP 173), the text form of Nostr keys (`nsec1…`) and Cordn links (`cordn1…`).
+
+const ALPHABET: str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+/// Why a key or link was refused. It never repeats the text, which may be a secret.
+@derive(Show, Eq)
+pub struct BadText { why: str }
+
+pub struct Bech32 { kind: str, data: Vec<u8> }
+
+fn checksum(kind: str, digits: [u8]) -> u32 {
+    let sum: u32 = 1
+    let i: u64 = 0
+    let n = kind.len()
+    while i < 2 * n + 1 + digits.len() {
+        let digit: u8 = if i < n { kind.byte(i) >> 5 }
+            else if i == n { 0u8 }
+            else if i <= 2 * n { kind.byte(i - n - 1) & 31 }
+            else { digits[i - 2 * n - 1] }
+        let top = sum >> 25
+        sum = ((sum & 0x1ffffff) << 5) ^ digit.to_u32()
+        if top & 1 != 0 { sum = sum ^ 0x3b6a57b2 }
+        if top & 2 != 0 { sum = sum ^ 0x26508e6d }
+        if top & 4 != 0 { sum = sum ^ 0x1ea119fa }
+        if top & 8 != 0 { sum = sum ^ 0x3d4233dd }
+        if top & 16 != 0 { sum = sum ^ 0x2a1462b3 }
+        i += 1
+    }
+    sum
+}
+
+pub fn bech32_decode(text: str) -> Bech32 fails { BadText } {
+    let lower = text.lower()
+    if text != lower && text != text.upper() { fail BadText { why: "it mixes capital and small letters" } }
+    let at = lower.rfind("1") ?? fail BadText { why: "it has no 1 after its first letters" }
+    if at == 0 || lower.len() < at + 7 || lower.len() > 5000 { fail BadText { why: "its length is wrong" } }
+    let kind = lower[0..at].clone()
+    let digits: Vec<u8> = []
+    for c in std.bytes.of_str(lower[at + 1..lower.len()]) {
+        let digit = std.bytes.of_str(ALPHABET).find_index({ a => a == c }) ?? fail BadText { why: "it has a character that can't be in it" }
+        digits.push(digit.to_u8())
+    }
+    if checksum(kind, digits.view_of()) != 1 { fail BadText { why: "its checksum is wrong, so part of it is missing or mistyped" } }
+
+    let data: Vec<u8> = []
+    let bits: u32 = 0
+    let have: u32 = 0
+    let i: u64 = 0
+    while i < digits.len() - 6 {
+        bits = ((bits << 5) | digits[i].to_u32()) & 0xfff
+        have += 5
+        if have >= 8 {
+            have -= 8
+            data.push((bits >> have).to_u8())
+        }
+        i += 1
+    }
+    if have >= 5 || bits & ((1u32 << have) - 1) != 0 { fail BadText { why: "its last characters are wrong" } }
+    Bech32 { kind, data }
+}
+
+pub fn bech32_encode(kind: str, data: [u8]) -> str {
+    let digits: Vec<u8> = []
+    let bits: u32 = 0
+    let have: u32 = 0
+    for b in data {
+        bits = ((bits << 8) | b.to_u32()) & 0xfff
+        have += 8
+        while have >= 5 {
+            have -= 5
+            digits.push(((bits >> have) & 31).to_u8())
+        }
+    }
+    if have > 0 { digits.push(((bits << (5 - have)) & 31).to_u8()) }
+    let i: u64 = 0
+    while i < 6 { digits.push(0); i += 1 }
+    let sum = checksum(kind, digits.view_of()) ^ 1
+    let start = digits.len() - 6
+    i = 0
+    while i < 6 {
+        digits[start + i] = ((sum >> (5 * (5 - i)).to_u32()) & 31).to_u8()
+        i += 1
+    }
+    let out = "${kind}1"
+    for d in digits { out.push_byte(ALPHABET.byte(d.to_u64())) }
+    out
+}
+
+pub fn hex(data: [u8]) -> str {
+    let out = ""
+    std.enc.push_hex_in(mut out, data, data.len(), std.enc.Case.Lower)
+    out
+}
+
+/// The private key in an `nsec1…`, as the 64 hex digits that the Cordn client reads.
+pub fn read_nsec(text: str) -> str fails { BadText } {
+    let b = bech32_decode(text.trim())?
+    if b.kind != "nsec" { fail BadText { why: "it starts with ${b.kind}1, not nsec1" } }
+    if b.data.len() != 32 { fail BadText { why: "its length is wrong" } }
+    hex(b.data.view_of())
+}
+
+/// The npub1… of a public key in hex.
+pub fn npub(key: str) -> str {
+    let data: Vec<u8> = []
+    try { let _ = data.push_hex_decoded(key)?; bech32_encode("npub", data.view_of()) } catch { std.Malformed { .. } => key.clone() }
+}
+
+/// Where a group is: its ID, and the server (coordinator) that carries it.
+@derive(Show, Eq)
+pub struct Group { id: str, server: str, relays: Vec<str> }
+
+/// Reads a `cordn1…` group reference, or an invite link that contains one.
+/// Format: spec/applications/group-ref.md in github.com/Cordn-msg/cordn.
+pub fn read_link(text: str) -> Group fails { BadText } {
+    let start = text.find("cordn1") ?? fail BadText { why: "it has no cordn1… in it" }
+    let end = start
+    while end < text.len() && std.text.is_ascii_alnum(text.byte(end)) { end += 1 }
+    let data = bech32_decode(text[start..end])?.data
+    let group = Group { id: "", server: "", relays: [] }
+    let i: u64 = 0
+    while i < data.len() {
+        if i + 2 > data.len() || i + 2 + data[i + 1].to_u64() > data.len() { fail BadText { why: "it ends too early" } }
+        let kind = data[i]
+        let value = data.view_of()[i + 2..i + 2 + data[i + 1].to_u64()]
+        i += 2 + data[i + 1].to_u64()
+        if kind == 0 {
+            if group.id.len() > 0 || value.len() == 0 { fail BadText { why: "it must name one group" } }
+            group.id = plain(value)?
+        } else if kind == 1 {
+            if group.server.len() > 0 || value.len() != 32 { fail BadText { why: "its server key is wrong" } }
+            group.server = hex(value)
+        } else if kind == 2 {
+            group.relays.push(plain(value)?)
+        }
+    }
+    if group.id.len() == 0 { fail BadText { why: "it must name one group" } }
+    if group.server.len() == 0 && group.relays.len() > 0 { fail BadText { why: "it has a relay but no server key" } }
+    group
+}
+
+/// Group IDs and relay addresses become arguments of the Cordn client, so only plain characters pass.
+fn plain(value: [u8]) -> str fails { BadText } {
+    let out = ""
+    for b in value {
+        if !std.text.is_ascii_alnum(b) && !std.bytes.of_str("-._~:/?&=%+").contains(b) { fail BadText { why: "it has a character that can't be in it" } }
+        out.push_byte(b)
+    }
+    if out.starts_with("-") { fail BadText { why: "a name in it starts with -" } }
+    out
+}

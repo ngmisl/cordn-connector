@@ -1,0 +1,111 @@
+# cordn-connector
+
+[![CI](https://github.com/ngmisl/cordn-connector/actions/workflows/ci.yml/badge.svg)](https://github.com/ngmisl/cordn-connector/actions/workflows/ci.yml)
+[![Licence: MITNC-1.0](https://img.shields.io/badge/licence-MITNC--1.0-blue)](LICENSE)
+
+A bot, written in [Blood](https://github.com/anomalyco/blood), that posts to a [Cordn](https://github.com/Cordn-msg/cordn) chat when something lands on the main branch of a GitHub repository. By default it posts the updates of [awesome-blood](https://github.com/ngmisl/awesome-blood).
+
+```
+🔴 Awesome Blood updated, 2 changes:
+• Add blood-browser
+• Add badges to the README
+https://github.com/ngmisl/awesome-blood/compare/aa24157...403b5ca
+```
+
+## How it works
+
+On every check, the bot:
+
+1. **Looks whether it is in the channel.** If it isn't, it asks to join. An admin of the channel has to approve that once. If the bot is removed later, it asks again.
+2. **Asks GitHub for the newest commits.** Everything that landed since the last post becomes one message. A merged pull request counts once, with its title.
+3. **Posts, then remembers where it was.** What lands while the bot waits for its approval is posted after it.
+
+Cordn chats are end-to-end encrypted. Blood has no library for that encryption (MLS), so the official client, [`@cordn/cli`](https://www.npmjs.com/package/@cordn/cli), does it. The connector runs it for every check.
+
+## Set up
+
+Needs Linux, [Blood](https://github.com/anomalyco/blood) 0.0.23 with Clang 16 or newer, and Node.js 20.12 or newer. The bot keeps encryption state, so it needs a computer that keeps its files. GitHub Actions doesn't.
+
+```sh
+git clone https://github.com/ngmisl/cordn-connector && cd cordn-connector
+npm ci --ignore-scripts
+blood pkg fetch && blood build -o cordn_connector
+
+# Settings, with a new key for the bot. The key is not shown.
+umask 077
+cp .env.example .env
+node --input-type=module -e 'import { generateSecretKey, nip19 } from "nostr-tools"; console.log(`CORDN_NSEC=${nip19.nsecEncode(generateSecretKey())}`)' >> .env
+```
+
+To use a key you already have, write it into `.env` yourself. Give the bot a key of its own, never your personal one.
+
+## Try it
+
+```sh
+./cordn_connector preview                    # prints the newest update; sends nothing, needs no key
+./cordn_connector preview --since aa24157    # what landed after that commit
+
+set -a; . ./.env; set +a                     # load the settings
+./cordn_connector once                       # asks to join, and prints the bot's public key
+```
+
+Now approve the join request in the chat. Compare the public key first. Then:
+
+```sh
+./cordn_connector post "Hello from the bot"  # posts to the real channel
+./cordn_connector run                        # checks every 5 minutes until you stop it
+```
+
+The first check only notes where the branch is. To post older changes too, add `--since` and the last commit you don't want posted.
+
+## Keep it running
+
+`cordn-connector.service` is a systemd unit. It expects this folder at `/opt/cordn-connector`, Node.js in the system path, and a user account for the bot alone:
+
+```sh
+sudo useradd --system --shell /usr/sbin/nologin cordn-connector
+sudo install -m 600 .env /etc/cordn-connector.env
+sudo cp cordn-connector.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now cordn-connector
+journalctl -u cordn-connector -f
+```
+
+The service has its own memory in `/var/lib/cordn-connector`. If you tried the bot by hand before, move `~/.local/state/cordn-connector` there first and give it to the new user, or the service has to be approved again.
+
+## Settings
+
+| Variable | |
+|---|---|
+| `CORDN_NSEC` | The bot's private key, `nsec1…` |
+| `CORDN_LINK` | The invite link of the chat |
+| `CONNECTOR_REPO` | The repository to watch, default `ngmisl/awesome-blood` |
+| `CONNECTOR_BRANCH` | Its branch, default `master` |
+| `CONNECTOR_TITLE` | Its name in posts, default `Awesome Blood` |
+| `CONNECTOR_DIR` | Where the bot keeps its memory, default `~/.local/state/cordn-connector` |
+| `CONNECTOR_GITHUB_TOKEN` | Only if GitHub answers 403. For a public repository, a token without any permissions is enough |
+| `CORDN_BIN` | The Cordn client, default `node_modules/.bin/cordn` |
+
+## Good to know
+
+- **The key** goes to the client through a pipe, so the bot writes it to no file and it is in no process list. The client stores its own copy encrypted, next to the key for that. Whoever can read the bot's folder can be the bot.
+- **Keep the folder.** Without it, the bot has to be approved again. Don't use a copy of it in two places at once.
+- **The bot is a full member.** It receives all messages of the channel and stores them encrypted in its folder. The connector never uses them and never answers.
+- **Only the channel in the link counts.** If a stranger adds the bot to another group, it doesn't post there.
+- **A post can appear twice, but none gets lost.** That happens if the bot is stopped, or the connection drops, in the moment between sending and noting it down.
+- **It looks at the newest 50 commits.** If more landed since the last post, or the branch was rewritten, the post names the newest change and links to the list.
+- **Blood is pre-alpha,** and its TLS library is unaudited. It is used only to read public data from GitHub.
+
+## Tests
+
+```sh
+blood test                                                # the logic, with stand-ins for GitHub and Cordn
+git clone https://github.com/Cordn-msg/cordn ../cordn     # the server is not on npm
+(cd ../cordn && npx pnpm@10.17.1 install --frozen-lockfile --ignore-scripts)
+node e2e/e2e.mjs ./cordn_connector ../cordn --github      # the whole path; needs Node.js 22.18 or newer
+```
+
+The end-to-end test starts a real Cordn server on your computer. The official client acts as the admin: it creates a channel, approves the bot, removes it and approves it again. It uses throwaway keys and never contacts a real chat. `--github` reads the real commits of awesome-blood, and can be left out.
+
+## Licence
+
+[MITNC-1.0](LICENSE)

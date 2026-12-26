@@ -1,0 +1,231 @@
+namespace cordn_connector
+
+const KEY: str = "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5"
+const KEY_HEX: str = "67dea2ed018072d675f5415ecfaed7d2597555e202d85b3d65ea4e58d2d92ffa"
+const LINK: str = "https://staircase.chat/app/#cordn1qgwhwumn8ghj7cm0wfjxutnxv4jkguewwfjkccte9e6x7mmvwvqjqs8q8exe2f7vx7yu36czgajdktxveysseldw3xqhx4tp7y7wk9hpqqjrxdphvgunvdf3956rgcnr956xvvnp94snwdnx95enyefkv5ergefex9snx2ns63q?m=eyJuYW1lIjoiQXdlc29tZSBCbG9vZCIsImljb24iOiLwn5S0In0"
+const GID: str = "347b9651-44bc-4f2a-a76f-32e6e24e91a3"
+
+test "reads a private key, and refuses anything else without repeating it" {
+    // The example pair from Nostr's NIP-19.
+    assert read_nsec(KEY)? == KEY_HEX
+    assert read_nsec("  $KEY\n")? == KEY_HEX
+    assert npub("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d")
+        == "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
+    for bad in [KEY_HEX, "", "nsec1", KEY[0..62], KEY.replace("vl0", "vl9"), npub(KEY_HEX), "Nsec1${KEY[5..63]}", "nsec1é"] {
+        try { let _ = read_nsec(bad)?; assert false } catch { BadText { why } => { assert bad.len() < 10 || !why.contains(bad[5..bad.len()]) } }
+    }
+}
+
+test "reads the invite link" {
+    let group = read_link(LINK)?
+    assert group.id == GID
+    assert group.relays == ["wss://cordn.feeds.relay.tools"]
+    assert group.server.len() == 64 && group.server.starts_with("40e03e4d9527")
+    let bare = std.text.split(std.text.split(LINK, "#")[1], "?")[0].clone()
+    assert read_link(bare)? == group
+}
+
+fn link(parts: Vec<u8>) -> str { bech32_encode("cordn", parts.view_of()) }
+
+test "refuses broken invite links" {
+    assert read_link(link([0, 1, 'a']))?.id == "a"
+    // An unknown part is skipped, as the format asks.
+    assert read_link(link([9, 1, 7, 0, 1, 'a']))?.id == "a"
+    let bad: Vec<str> = [
+        "", "https://staircase.chat/app/", LINK.replace("qgwh", "qgwq"), link([]), link([0, 0]), link([0]), link([0, 5, 'a']),
+        link([0, 1, 'a', 0, 1, 'b']), link([0, 1, 'a', 1, 1, 7]), link([0, 1, 'a', 2, 1, 'r']),
+        // These would add an option or a second argument to the client's command.
+        link([0, 3, 'a', ' ', 'b']), link([0, 2, '-', 'x']), link([0, 2, 'a', '"']), link([0, 2, 'a', '\n']),
+    ]
+    for text in bad { try { let _ = read_link(text)?; std.test.fail_msg(text) } catch { BadText { .. } => {} } }
+}
+
+fn commit(sha: str, message: str, parents: Vec<str>) -> Commit {
+    Commit { sha: sha.clone(), commit: Body { message: message.clone() }, parents: parents.map({ p => Parent { sha: p.clone() } }) }
+}
+
+fn source() -> Source { Source { title: "Awesome Blood", repo: "ngmisl/awesome-blood", branch: "master" } }
+
+test "one change, several changes, and a merged pull request" {
+    let old = commit("aaaaaaaa1", "Start", [])
+    let one = commit("bbbbbbbb2", "Add blood-browser\n\nIt is new.", ["aaaaaaaa1"])
+    assert announce(source(), [one.clone(), old.clone()], "aaaaaaaa1")
+        == "🔴 Awesome Blood updated: Add blood-browser\nhttps://github.com/ngmisl/awesome-blood/commit/bbbbbbb"
+
+    // The two commits of the pull request are in the list too, but only the merge is announced.
+    let merge = commit("eeeeeeee5", "Merge pull request #7 from ada/regex\n\nAdd a regex library", ["bbbbbbbb2", "dddddddd4"])
+    let list: Vec<Commit> = [merge, commit("dddddddd4", "wip 2", ["cccccccc3"]), commit("cccccccc3", "wip", ["aaaaaaaa1"]), one, old]
+    assert announce(source(), list, "aaaaaaaa1")
+        == "🔴 Awesome Blood updated, 2 changes:\n• Add blood-browser\n• Add a regex library\nhttps://github.com/ngmisl/awesome-blood/compare/aaaaaaa...eeeeeee"
+}
+
+test "a rewritten history gives one short post, and a long list is cut" {
+    let list: Vec<Commit> = []
+    let i: u64 = 30
+    while i > 0 { list.push(commit("commit-${i + 100}", "Change $i", ["commit-${i + 99}"])); i -= 1 }
+    assert announce(source(), list, "gone")
+        == "🔴 Awesome Blood updated: Change 30, and more\nhttps://github.com/ngmisl/awesome-blood/commits/master"
+    let text = announce(source(), list, "commit-110")
+    assert text.contains("updated, 20 changes:\n• Change 11\n") && text.contains("• Change 20\n• and 10 more\n") && !text.contains("Change 21")
+}
+
+test "titles can't hide or fake anything" {
+    assert title_of("Fix\u{202e}ti \u{7}bell") == "Fix ti  bell"
+    assert title_of("\n\n") == "(no title)"
+    assert title_of("é".repeat(500)).len() <= MAX_TITLE
+    assert title_of("Merge pull request #1 from a/b") == "Merge pull request #1 from a/b"
+}
+
+/// A stand-in for the Cordn client that knows whether an admin approved the bot.
+service Admin {
+    fn approve(id: str)
+    fn remove()
+    fn break_down(on: bool)
+    fn sent() -> Vec<str>
+    fn asked() -> u64
+}
+
+struct Server { group: str = "", member: bool = false, removed: bool = false, broken: bool = false, sent: Vec<str> = [], asked: u64 = 0 }
+
+layer FakeCordn: Cordn, Admin {
+    let server: std.sync.Shared<std.sync.Mutex<Server>> = std.sync.Shared.new_mutex<Server>(Server {})
+
+    fn approve(id: str) { std.sync.Shared.with_mutex(server, { mut s => s.group = id.clone(); s.member = false; s.removed = false }) }
+    fn remove() { std.sync.Shared.with_mutex(server, { mut s => s.group = ""; s.removed = true }) }
+    fn break_down(on: bool) { std.sync.Shared.with_mutex(server, { mut s => s.broken = on }) }
+    fn sent() -> Vec<str> { std.sync.Shared.with_mutex(server, { s => s.sent.clone() }) }
+    fn asked() -> u64 { std.sync.Shared.with_mutex(server, { s => s.asked }) }
+
+    fn run(command: str) -> str fails { CordnError } {
+        let answer: Result<str, str> = std.sync.Shared.with_mutex(server, { mut s =>
+            let words = std.text.split(command, " ")
+            if s.broken { .Err("timed out") }
+            else if words[0] == "use" { if s.removed { .Err("Group is no longer active because this session was removed: x") } else { .Ok("selected group") } }
+            else if words[0] == "fetch-welcomes" { .Ok(if s.group.len() > 0 && !s.member { "srv:ref:1 keyPackageRef=ref at=1\n" } else { "(none)\n" }) }
+            else if words[0] == "accept-welcome" { s.member = true; .Ok("accepted welcome into ${words[2]} name=X\n") }
+            else if words[0] == "group-info" { .Ok("alias=x\ngroupId=${s.group}\ncursor=1\n") }
+            else if words[0] == "request-join" { s.asked += 1; .Ok("stored join request\n") }
+            else if words[0] == "status" { .Ok("stablePubkey: ${KEY_HEX}\n") }
+            else if words[0] == "send-to" { if s.member { s.sent.push(command.clone()); .Ok("sent cursor=1\n") } else { .Err("Unknown group alias: x") } }
+            else { .Ok("") }
+        })
+        match answer { .Ok(text) => text, .Err(why) => fail CordnError { why } }
+    }
+}
+
+fn branch_is(commits: Vec<Commit>) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get("/repos/ngmisl/awesome-blood/commits", 200, std.json.encode(commits))
+}
+
+test "asks to join, waits, posts what landed meanwhile, and posts it once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, FakeCordn, http.Client.Stub(.empty()) } {
+        let group = Group { id: GID, server: "", relays: [] }
+        let c1 = commit("aaaaaaaa1", "Start", [])
+        let c2 = commit("bbbbbbbb2", "Add \"quotes\" and \\", ["aaaaaaaa1"])
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+
+        // GitHub is down, but the bot already asks to join.
+        http.ClientStubCtrl.on_get("/repos/ngmisl/awesome-blood/commits", 500, "")
+        try { check(source(), group, "/m.json", "")?; assert false } catch { Trouble { .. } => {}, _ => ? }
+        assert Admin.asked() == 1
+
+        branch_is([c1.clone()])
+        check(source(), group, "/m.json", "")?
+        assert Admin.asked() == 1 && load_memory("/m.json")?.last == "aaaaaaaa1"
+
+        // Not approved yet: no post, and no second request.
+        branch_is([c2.clone(), c1.clone()])
+        check(source(), group, "/m.json", "")?
+        assert Admin.asked() == 1 && Admin.sent().is_empty()
+
+        // Nobody answered for a week: it asks once more.
+        std.sys.Clock.Test.advance(std.time.seconds(8 * 24 * 3600))
+        check(source(), group, "/m.json", "")?
+        check(source(), group, "/m.json", "")?
+        assert Admin.asked() == 2
+
+        // Approved, but the server is down: the change is kept.
+        Admin.approve(GID)
+        Admin.break_down(true)
+        try { check(source(), group, "/m.json", "")?; assert false } catch { CordnError { why } => { assert why == "timed out" }, _ => ? }
+        Admin.break_down(false)
+
+        check(source(), group, "/m.json", "")?
+        check(source(), group, "/m.json", "")?
+        assert Admin.sent().len() == 1
+        assert Admin.sent()[0].contains("\"🔴 Awesome Blood updated: Add \\\"quotes\\\" and \\\\\nhttps://")
+        assert load_memory("/m.json")?.last == "bbbbbbbb2"
+    }
+}
+
+test "asks again when it was removed, and never posts to a stranger's group" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, FakeCordn, http.Client.Stub(.empty()) } {
+        let group = Group { id: GID, server: "", relays: [] }
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        branch_is([commit("bbbbbbbb2", "Two", ["aaaaaaaa1"]), commit("aaaaaaaa1", "One", [])])
+
+        Admin.approve("someone-elses-group")
+        check(source(), group, "/m.json", "aaaaaaaa1")?
+        assert Admin.sent().is_empty() && Admin.asked() == 1 && load_memory("/m.json")?.alias == ""
+
+        Admin.approve(GID)
+        check(source(), group, "/m.json", "")?
+        assert Admin.sent().len() == 1
+
+        Admin.remove()
+        check(source(), group, "/m.json", "")?
+        check(source(), group, "/m.json", "")?
+        assert Admin.asked() == 2 && load_memory("/m.json")?.alias == ""
+
+        // A text of the user's own waits for the approval too.
+        try { post(group, "/m.json", "hello")?; assert false } catch { Trouble { .. } => {}, _ => ? }
+        Admin.approve(GID)
+        post(group, "/m.json", "hello")?
+        assert Admin.sent().len() == 2 && Admin.sent()[1].ends_with(" \"hello\"")
+    }
+}
+
+test "a damaged memory file stops the bot instead of starting over" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/m.json", "{oops")?
+        try { let _ = load_memory("/m.json")?; assert false } catch { Trouble { why } => { assert why.contains("/m.json is damaged") }, _ => ? }
+    }
+}
+
+test "GitHub errors are explained" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/repos/ngmisl/awesome-blood/commits", 403, "{}")
+        try { let _ = fetch_commits(source())?; assert false } catch { Trouble { why } => { assert why.contains("403 for ngmisl/awesome-blood") && why.contains("CONNECTOR_GITHUB_TOKEN") } }
+        assert http.ClientStubCtrl.requests()[0].headers.get("Authorization").is_none()
+        let from = source()
+        from.token = "secret"
+        try { let _ = fetch_commits(from)?; assert false } catch { Trouble { why } => { assert !why.contains("secret") } }
+        assert http.ClientStubCtrl.requests()[1].headers.get("Authorization") == .Some("Bearer secret")
+    }
+}
+
+test "the client's message is found in a program trace" {
+    assert reason("/x/cli.js:9\n  throw new Error(\n  ^\n\nError: Unknown relay\n    at main (/x/cli.js:9)\n\nNode.js v22.24.0\n") == "Error: Unknown relay"
+    assert reason("warning: a\nUnknown group alias: x\n") == "Unknown group alias: x"
+    assert reason("{\"level\":50,\"msg\":\"Publish failed; will retry\"}\n") == "no answer from the Cordn server"
+}
+
+test "options" {
+    assert parse(["run"])?.every == 5
+    assert parse(["run", "--every", "10", "--since", "ABCDEF1"])?.since == "abcdef1"
+    assert parse(["post", "hi there"])?.text == "hi there"
+    let bad: Vec<Vec<str>> = [[], ["go"], ["post"], ["post", " "], ["post", "a", "b"], ["run", "--every"], ["run", "--every", "1"],
+        ["once", "--every", "5"], ["once", "--since", "abc"], ["once", "extra"]]
+    for args in bad { try { let _ = parse(args.view_of())?; std.test.fail_msg(std.text.join(args, " ")) } catch { Trouble { .. } => {} } }
+}
+
+test "settings that would change the web address are refused" {
+    provide { std.sys.Env.Test } {
+        assert read_source()?.repo == "ngmisl/awesome-blood"
+        for bad in ["awesome-blood", "a/b/c", "a/b?x=1", "../b", "a/b c"] {
+            std.sys.Env.Test.set("CONNECTOR_REPO", bad)
+            try { let _ = read_source()?; std.test.fail_msg(bad) } catch { Trouble { .. } => {} }
+        }
+    }
+}

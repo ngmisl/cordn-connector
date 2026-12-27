@@ -24,7 +24,7 @@ Cordn chats are end-to-end encrypted. Blood has no library for that encryption (
 
 ## Set up
 
-Needs Linux, [Blood](https://github.com/anomalyco/blood) 0.0.23 with Clang 16 or newer, Node.js 20.12 or newer, and git. The bot keeps encryption state, so it needs a computer that keeps its files. GitHub Actions doesn't.
+Needs Linux, [Blood](https://github.com/anomalyco/blood) 0.0.24 with Clang 16 or newer, Node.js 20.12 or newer, and git. The bot keeps encryption state, so it needs a computer that keeps its files. GitHub Actions doesn't.
 
 ```sh
 git clone https://github.com/ngmisl/cordn-connector && cd cordn-connector

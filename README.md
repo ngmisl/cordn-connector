@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/ngmisl/cordn-connector/actions/workflows/ci.yml/badge.svg)](https://github.com/ngmisl/cordn-connector/actions/workflows/ci.yml)
 [![Licence: MITNC-1.0](https://img.shields.io/badge/licence-MITNC--1.0-blue)](LICENSE)
+[![Awesome Blood](https://img.shields.io/badge/Awesome-Blood-7a1f2b)](https://ngmisl.github.io/awesome-blood/)
 
 A bot, written in [Blood](https://github.com/anomalyco/blood), that posts to a [Cordn](https://github.com/Cordn-msg/cordn) chat when something lands on the main branch of a GitHub repository. By default it posts the updates of [awesome-blood](https://github.com/ngmisl/awesome-blood).
 
